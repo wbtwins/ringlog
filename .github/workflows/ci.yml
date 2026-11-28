@@ -1,0 +1,38 @@
+name: ci
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shards: [ "1", "4" ]
+        cc: [ gcc, clang ]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compiler version
+        run: ${{ matrix.cc }} --version | head -1
+
+      - name: Build and test (SHARDS=${{ matrix.shards }})
+        env:
+          CC: ${{ matrix.cc }}
+          SHARDS: ${{ matrix.shards }}
+        run: |
+          make clean
+          make test bench example example_embedded
+          ./test
+
+      - name: Sanitizers
+        if: matrix.cc == 'gcc' && matrix.shards == '4'
+        run: |
+          gcc -std=c99 -O1 -g -pthread -fsanitize=address,undefined \
+              -DRINGLOG_SHARDS=4 -o test_asan test.c ringlog.c
+          ASAN_OPTIONS=detect_leaks=1 ./test_asan

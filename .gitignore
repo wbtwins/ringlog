@@ -1,0 +1,15 @@
+# build artifacts
+*.o
+*.a
+test
+bench
+example
+example_embedded
+
+# runtime output
+*.log
+
+# editor / OS
+.vscode/
+.idea/
+.DS_Store

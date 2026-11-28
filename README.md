@@ -1,0 +1,312 @@
+# ringlog
+
+Per-level ring-buffer logger for C99. Lock-free consumer, sharded producers,
+bounded memory, no `malloc`, no dependencies. About 450 lines.
+
+**Features**
+
+- Six levels, each with its own ring — a DEBUG flood cannot evict ERROR/FATAL
+- Optional sharding (`-DRINGLOG_SHARDS=4`): 4 threads writing the same level go
+  from 10 to 79 M calls/s on a 4-core ARMv8
+- IRQ hooks (`ringlog_set_irq_hooks`) — safe on single-core MCUs
+- Writer returns `int`; write failures are counted (`ringlog_failed()`)
+- 64-bit timestamps — no 49.7-day wrap
+- Cache-line separated head/tail, TTAS spinlock
+- Drops with a counter instead of blocking the caller
+
+**Quick start**
+
+```c
+#include "ringlog.h"
+
+int main(void) {
+    FILE *fp = fopen("app.log", "a");
+    ringlog_init(ringlog_file_writer, fp);
+    ringlog_set_level(RINGLOG_LVL_INFO);
+
+    RINGLOG_INFO("server started on port %d", 8080);
+    RINGLOG_ERROR("connect failed: %s", strerror(errno));
+
+    ringlog_flush(0);          /* drain, priority order FATAL -> TRACE */
+    fclose(fp);
+    return 0;
+}
+```
+
+**Build and test**
+
+```sh
+make check                # build + run the six test groups
+make bench SHARDS=4       # throughput benchmark
+make example              # Linux demo: background consumer thread
+make example_embedded     # MCU skeleton: IRQ hooks + UART writer
+```
+
+Requires a C99 compiler with `__atomic` builtins (GCC 4.7+ / Clang 3.1+).
+
+---
+
+# 中文文档
+
+每个日志级别一个独立环形缓冲。低级日志刷屏时，ERROR/FATAL 仍然能进自己的缓冲。
+纯 C99，无 malloc，无外部依赖。
+
+v4 的三处性能优化（针对压力测试暴露的瓶颈）：
+1. **缓存行分离**：`head/spin` 与 `tail/stats` 放在不同 64B 行，消除 false sharing
+2. **TTAS 自旋锁**：先本地空转读再 CAS，高竞争下少很多总线流量
+3. **可选分片** `RINGLOG_SHARDS`：同一级别再分 N 片，生产者按线程 ID 选片；
+   ERROR/FATAL 不分片，保持完整容量
+
+v3 引入的：关中断钩子、writer 返回 int + 失败计数、64 位时间戳。
+
+## 文件
+
+| 文件 | 说明 |
+|---|---|
+| `ringlog.h` | 公共接口与容量配置 |
+| `ringlog.c` | 实现（约 260 行） |
+| `test.c` | 隔离性 / 优先级 / 批量上限 / 写失败 / 关中断 / 并发 六组测试（SHARDS=1/2/4/8 均通过） |
+| `example.c` | Linux 完整示例：后台线程消费 + 六级别混写 + 统计 |
+| `example_embedded.c` | MCU/RTOS 骨架：关中断钩子 + 串口 writer + 中断只入队 |
+
+## 为什么分级
+
+单环的问题：DEBUG 刷屏时缓冲被占满，真正重要的 ERROR 也被丢掉。
+
+分级后：
+
+```
+TRACE ─► [16 槽]
+DEBUG ─► [64 槽]
+INFO  ─► [64 槽]
+WARN  ─► [64 槽]
+ERROR ─► [32 槽]
+FATAL ─► [16 槽]
+         合计 256 槽，每环独立 head/tail/锁/dropped 计数
+```
+
+消费者按 `FATAL → ERROR → WARN → INFO → DEBUG → TRACE` 顺序取，关键日志永远先出去。
+
+## 快速上手
+
+```c
+#include "ringlog.h"
+
+int main(void) {
+    FILE *fp = fopen("app.log", "a");
+    ringlog_init(ringlog_file_writer, fp);
+    ringlog_set_clock(my_now_ms);          /* 可选，返回 uint64_t 毫秒 */
+    ringlog_set_level(RINGLOG_LVL_INFO);   /* 运行期过滤 */
+
+    RINGLOG_INFO("server started on port %d", 8080);
+    RINGLOG_ERROR("connect failed: %s", strerror(errno));
+
+    ringlog_flush(0);                      /* 按优先级全部取走 */
+    return 0;
+}
+```
+
+后台线程里：
+
+```c
+void log_task(void *arg) {
+    for (;;) {
+        ringlog_flush(32);   /* 每轮最多 32 条，避免饿死其他任务 */
+        osDelay(10);
+    }
+}
+```
+
+`ringlog_write()` 只做一次 `vsnprintf` + 一次定长 `memcpy`，然后返回，不做任何 I/O。
+
+## 容量配置
+
+```c
+#define RINGLOG_CAP_TRACE 16    /* 必须是 2 的幂 */
+#define RINGLOG_CAP_DEBUG 64
+#define RINGLOG_CAP_INFO  64
+#define RINGLOG_CAP_WARN  64
+#define RINGLOG_CAP_ERROR 32
+#define RINGLOG_CAP_FATAL 16
+
+#define RINGLOG_SHARDS 1        /* 每级分片数：1=不分片，4/8 降低同级别锁竞争 */
+#define RINGLOG_SLOT_SIZE 192   /* 单条正文最大字节 */
+#define RINGLOG_MIN_LEVEL 0     /* 编译期裁掉更低的级别 */
+```
+
+内存 = `槽总数 × (SLOT_SIZE + 16)`（64 位时间戳让每槽多 4 字节，并对齐到 8）。
+
+- 默认 256 槽 × 208 B = 52 KB
+- 小内存 MCU：`TRACE 8 / DEBUG 16 / INFO 32 / WARN 16 / ERROR 8 / FATAL 4` + `SLOT_SIZE 128` ≈ 12 KB
+- Linux 侧：每级翻 4 倍 ≈ 208 KB
+
+**关键级别建议**：ERROR/FATAL 的容量按“最坏情况下没人消费时也要能存住”来定，不用跟 DEBUG 抢空间。
+
+## API
+
+```c
+void ringlog_init(ringlog_writer_fn writer, void *user);
+void ringlog_set_clock(ringlog_clock_fn clock);      /* uint64_t 毫秒 */
+void ringlog_set_level(int level);
+void ringlog_set_irq_hooks(ringlog_irq_save_fn save, ringlog_irq_restore_fn restore);
+
+void ringlog_write(int level, const char *fmt, ...);        /* 生产者 */
+void ringlog_write_raw(int level, const char *text, size_t len);
+
+size_t ringlog_flush(size_t max_records);                   /* 按优先级，0=全部 */
+size_t ringlog_flush_level(int level, size_t max_records);  /* 只取一级 */
+
+size_t   ringlog_pending(void);
+size_t   ringlog_pending_level(int level);
+uint32_t ringlog_dropped(void);
+uint32_t ringlog_dropped_level(int level);
+uint32_t ringlog_failed(void);
+uint32_t ringlog_failed_level(int level);
+void     ringlog_reset_dropped(void);                       /* 同时清零 failed */
+
+/* 内置出口：返回 0 成功，-1 失败 */
+int  ringlog_file_writer(int level, uint64_t ts, const char *text, size_t len, void *user);
+void ringlog_set_file(void *fp);
+```
+
+writer 签名：`int (*)(int level, uint64_t ts, const char *text, size_t len, void *user)`，
+返回非 0 表示写失败，该条计入 `ringlog_failed()`，**tail 仍然推进**，不会卡住队列。
+
+宏：`RINGLOG_TRACE / DEBUG / INFO / WARN / ERROR / FATAL`。
+
+## 嵌入式接入（单核必须做）
+
+默认每个环一把自旋锁，只适合多核/线程环境。**单核 MCU 上主循环持锁时被中断、中断里又打日志会死锁**，
+必须注册关中断钩子：
+
+```c
+/* Cortex-M / FreeRTOS 示例 */
+static uint32_t irq_save(void) {
+    uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+    return primask;
+}
+
+static void irq_restore(uint32_t primask) {
+    __set_PRIMASK(primask);
+}
+
+int main(void) {
+    ringlog_init(ringlog_file_writer, NULL);
+    ringlog_set_irq_hooks(irq_save, irq_restore);   /* 关键 */
+    ...
+}
+```
+
+注册后生产者路径走 `irq_save/irq_restore`，不再用自旋锁。然后起一个低优先级任务消费：
+
+```c
+void log_task(void *arg) {
+    for (;;) {
+        ringlog_flush(32);   /* 限量，避免饿死其他任务 */
+        osDelay(10);
+    }
+}
+```
+
+中断里只建议用 `ringlog_write_raw()`：`vsnprintf` 在部分嵌入式 libc 里不可重入，浮点格式化还会拉进大量代码。
+
+如果关中断时间不能接受（比如写日志频率很高），可以只在生产者侧用一个“尝试加锁失败就丢弃”的原子标志，
+但那样会丢日志，需要权衡。
+
+## 行为
+
+- 某一级缓冲满了，只丢**这一级**的新记录，其他级别不受影响
+- `ringlog_dropped_level(lvl)` 可以定位是哪一级在丢
+- 消费者只允许一个线程；生产者可以任意多线程/中断
+- 记录定长，无碎片，无 malloc
+
+## 示例
+
+```sh
+# Linux：后台线程每 5 ms 取一批，写 example.log
+gcc -std=c99 -O2 -pthread -Wall -Wextra -o example example.c ringlog.c && ./example
+# 输出：dropped=0 failed=0 pending=0
+# 文件里能看到 ERROR 先于 WARN 先于 INFO 先于 DEBUG
+
+# 嵌入式骨架（PC 上验证语法）
+gcc -std=c99 -O2 -Wall -Wextra -o example_embedded example_embedded.c ringlog.c && ./example_embedded
+```
+
+`example.c` 的消费线程：
+
+```c
+static void *log_worker(void *arg) {
+    FILE *fp = (FILE *)arg;
+    while (g_run) {
+        if (ringlog_flush(64) != 0) fflush(fp);
+        usleep(5000);
+    }
+    ringlog_flush(0);
+    fflush(fp);
+    return NULL;
+}
+```
+
+`example_embedded.c` 的关键两行：
+
+```c
+ringlog_set_irq_hooks(plat_irq_save, plat_irq_restore);   /* 单核必须 */
+ringlog_write_raw(RINGLOG_LVL_ERROR, "ISR: uart rx overrun", 21);  /* 中断里只入队 */
+```
+
+## 压力测试
+
+```sh
+gcc -std=c99 -O2 -pthread -Wall -Wextra -o bench bench.c ringlog.c && ./bench
+```
+
+本机（4 核 ARMv8，-O2）结果：
+
+v4 实测（同一台 4 核 ARMv8，`-O2`，每项取三次运行的中位值）：
+
+| 场景 | SHARDS=1 | SHARDS=4 | SHARDS=8 |
+|---|---|---|---|
+| A 单线程 push | 43.4 M/s | 43.6 | 38.5 |
+| B 4 线程同级别 | 10.1 M/s | **79.1** | **76.8** |
+| B2 4 线程不同级别 | 55.0 M/s | 77.1 | 77.9 |
+| C 格式化写入 | 5.8 M/s | 5.9 | 6.3 |
+| D 1P1C 产/消 | 11.3 / 7.5 | 11.5 / 6.9 | 14.2 / 6.7 |
+| D 4P1C 产/消 | 6.9 / 1.8 | **47.5 / 3.1** | **52.8 / 2.4** |
+| F 混合负载 10s 产/消 | 8.5 / 1.0 | 30.4 / 3.2 | 32.6 / 1.9 |
+| G 分片分布（4 线程） | 63（1 片） | 60（4 片各 15） | 28（4 片各 7） |
+
+结论：
+
+1. **分片是决定性优化**：4 线程写同一级别从 10 → 79 M/s（7.9 倍），端到端 4P1C 从 6.9 → 52.8 M/s。
+2. **消费端永远是瓶颈**：所有配置下 consumed 都在 2–7.5 M/s，因为单消费者 + `vsnprintf`。
+3. **分片均匀性可验证**：4 线程写 100 条 INFO，SHARDS=4 时 pending=60（4 片各满 15），说明每线程落到了不同片。
+4. **FATAL 在极端负载下仍会丢**：混合负载里 FATAL 占 2%、生产 30 M/s（约 60 万条/秒），16 槽的环 2 秒就满。
+   真实系统的 FATAL 远低于此；要硬保证就把 `RINGLOG_CAP_FATAL` 调大。
+5. 丢弃严格守恒：`consumed + dropped + pending == produced`，所有配置、所有场景都成立。
+
+建议：多线程且都用 INFO/DEBUG 宏的项目开 `-DRINGLOG_SHARDS=4`；单线程或 MCU 保持 1。
+
+内存检查：
+
+```sh
+gcc -std=c99 -O1 -g -pthread -fsanitize=address,undefined -o test_asan test.c ringlog.c
+./test_asan
+```
+
+ASan + UBSan 全绿，无越界、无泄漏、无未定义行为。
+
+## 测试
+
+```sh
+gcc -std=c99 -O2 -pthread -Wall -Wextra -o test test.c ringlog.c && ./test
+```
+
+四组断言：
+
+1. **isolation**：DEBUG 灌 500 条（环 64 槽）→ DEBUG 丢 437，ERROR 5 条零丢失
+2. **priority**：混合写入后 flush，输出顺序必须是 `FATAL FATAL ERROR ERROR WARN INFO DEBUG TRACE`
+3. **limit**：`flush(3)` 只取 3 条，且是 FATAL×2 + ERROR×1，剩余各环计数正确
+4. **failed**：writer 隔条返回 -1 → `ringlog_failed() == 2`，队列仍被清空
+5. **irq**：注册假钩子 → save/restore 次数相等且被调用
+6. **concurrent**：4 线程 × 5000 条，`consumed + dropped == total`，序号单调，无损坏
