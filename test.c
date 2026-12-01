@@ -305,6 +305,127 @@ static int test_concurrent(void)
     return fail;
 }
 
+
+/* ---------- 运行时配置 ---------- */
+static int test_config(void)
+{
+    ringlog_config_t cfg;
+    int fail = 0, i;
+
+    ringlog_config_default(&cfg);
+    printf("[config] default shards=%u slot=%u caps=", cfg.shards, cfg.slot_size);
+    for (i = 0; i < RINGLOG_LVL_COUNT; i++) printf("%u ", cfg.cap[i]);
+    printf("\n");
+    if (cfg.shards != RINGLOG_SHARDS) { printf("  FAIL: default shards\n"); fail = 1; }
+
+    /* 合法：4 分片、每级 32 槽、槽长 128 */
+    cfg.shards = 4;
+    for (i = 0; i < RINGLOG_LVL_COUNT; i++) cfg.cap[i] = 32;
+    cfg.slot_size = 128;
+    cfg.min_level = RINGLOG_LVL_TRACE;
+    if (ringlog_init_ex(&cfg, order_writer, NULL) != 0) {
+        printf("  FAIL: init_ex rejected valid config\n");
+        fail = 1;
+    } else {
+        char big[200];
+        size_t n;
+        memset(big, 'x', sizeof big - 1);
+        big[sizeof big - 1] = '\0';
+        ringlog_set_level(RINGLOG_LVL_TRACE);
+        ringlog_reset_dropped();
+        g_order_n = 0;
+        RINGLOG_INFO("%s", big);          /* 应被截到 128 */
+        n = ringlog_flush(0);
+        printf("[config] truncated write flushed=%zu\n", n);
+        if (n != 1) { printf("  FAIL: truncated write lost\n"); fail = 1; }
+    }
+
+    /* 非法参数必须被拒 */
+    {
+        struct { const char *name; ringlog_config_t c; } bad[] = {
+            { "shards=3 (not pow2)", { {32,32,32,32,32,32}, 3, 128, 0 } },
+            { "shards=16 (>max)",    { {32,32,32,32,32,32}, 16, 128, 0 } },
+            { "cap=33 (not pow2)",   { {33,32,32,32,32,32}, 1, 128, 0 } },
+            { "slot too big",        { {32,32,32,32,32,32}, 1, RINGLOG_SLOT_SIZE + 1, 0 } },
+            { "pool overflow",       { {64,64,64,64,64,64}, 1, 128, 0 } },
+        };
+        size_t k;
+        for (k = 0; k < sizeof(bad) / sizeof(bad[0]); k++) {
+            int rc = ringlog_init_ex(&bad[k].c, order_writer, NULL);
+            printf("[config] reject %-22s -> rc=%d\n", bad[k].name, rc);
+            if (rc == 0) { printf("  FAIL: accepted invalid config\n"); fail = 1; }
+        }
+    }
+
+    /* 回到默认，避免影响后续测试 */
+    ringlog_config_default(&cfg);
+    ringlog_init_ex(&cfg, order_writer, NULL);
+    return fail;
+}
+
+/* ---------- 文件滚动 ---------- */
+static long file_size(const char *p)
+{
+    FILE *f = fopen(p, "rb");
+    long n;
+    if (!f) return -1;
+    fseek(f, 0, SEEK_END);
+    n = ftell(f);
+    fclose(f);
+    return n;
+}
+
+static int test_rotation(void)
+{
+    ringlog_file_t *f;
+    ringlog_config_t cfg;
+    char line[80];
+    long base, r1, r2;
+    int i, fail = 0;
+
+    remove("/tmp/rl_rot.log");
+    remove("/tmp/rl_rot.log.1");
+    remove("/tmp/rl_rot.log.2");
+    remove("/tmp/rl_rot.log.3");
+
+    f = ringlog_file_open("/tmp/rl_rot.log", 4096, 2);
+    if (f == NULL) { printf("  FAIL: file open\n"); return 1; }
+
+    ringlog_config_default(&cfg);
+    cfg.min_level = RINGLOG_LVL_TRACE;
+    if (ringlog_init_ex(&cfg, ringlog_file_rotating_writer, f) != 0) {
+        printf("  FAIL: init with rotating writer\n");
+        ringlog_file_close(f);
+        return 1;
+    }
+    ringlog_set_level(RINGLOG_LVL_TRACE);
+
+    for (i = 0; i < 400; i++) {
+        snprintf(line, sizeof line, "rotation-test-line-%03d-abcdefghijklmnopqrstuvwxyz", i);
+        RINGLOG_INFO("%s", line);
+        (void)ringlog_flush(0);
+    }
+    ringlog_file_close(f);
+
+    base = file_size("/tmp/rl_rot.log");
+    r1 = file_size("/tmp/rl_rot.log.1");
+    r2 = file_size("/tmp/rl_rot.log.2");
+    printf("[rotation] base=%ld .1=%ld .2=%ld (limit 4096, keep 2)\n", base, r1, r2);
+
+    if (base < 0) { printf("  FAIL: base log missing\n"); fail = 1; }
+    if (r1 < 0)   { printf("  FAIL: no rotated file .1\n"); fail = 1; }
+    if (r2 < 0)   { printf("  FAIL: no rotated file .2\n"); fail = 1; }
+    if (base > 4096 + 200) { printf("  FAIL: base log exceeds limit\n"); fail = 1; }
+    if (file_size("/tmp/rl_rot.log.3") >= 0) {
+        printf("  FAIL: kept more files than max_files\n"); fail = 1;
+    }
+
+    remove("/tmp/rl_rot.log");
+    remove("/tmp/rl_rot.log.1");
+    remove("/tmp/rl_rot.log.2");
+    return fail;
+}
+
 int main(void)
 {
     int fail = 0;
@@ -314,6 +435,8 @@ int main(void)
     fail |= test_failed();
     fail |= test_irq_hooks();
     fail |= test_concurrent();
+    fail |= test_config();
+    fail |= test_rotation();
     printf(fail ? "RESULT: FAIL\n" : "RESULT: ALL OK\n");
     return fail ? 1 : 0;
 }

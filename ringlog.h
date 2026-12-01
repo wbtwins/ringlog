@@ -46,6 +46,11 @@ extern "C" {
 #define RINGLOG_SHARDS 1
 #endif
 
+/* 编译期允许的最大分片数：运行时配置不能超过它（决定 g_rings 数组大小） */
+#ifndef RINGLOG_SHARDS_MAX
+#define RINGLOG_SHARDS_MAX 8
+#endif
+
 #ifndef RINGLOG_SLOT_SIZE
 #define RINGLOG_SLOT_SIZE 192
 #endif
@@ -77,6 +82,24 @@ typedef uint32_t (*ringlog_irq_save_fn)(void);
 typedef void (*ringlog_irq_restore_fn)(uint32_t state);
 
 void ringlog_init(ringlog_writer_fn writer, void *user);
+
+/* ---- 运行时配置 ----
+ * 编译期宏给出的是上限与默认值；下面的结构体让程序在启动时按实际核数、
+ * 内存预算调整槽数与分片数，不必重新编译。
+ * 字段填 0 表示沿用编译期默认值。
+ */
+typedef struct {
+    uint32_t cap[RINGLOG_LVL_COUNT]; /* 每级槽数，必须 2 的幂 */
+    uint32_t shards;                 /* 分片数，2 的幂，1..RINGLOG_SHARDS_MAX */
+    uint32_t slot_size;              /* 槽内文本容量，<= RINGLOG_SLOT_SIZE */
+    int      min_level;              /* 低于该级别直接丢弃 */
+} ringlog_config_t;
+
+/* 用编译期默认值填充 cfg */
+void ringlog_config_default(ringlog_config_t *cfg);
+
+/* 带配置初始化：成功 0，参数非法 -1（此时不改变任何状态） */
+int ringlog_init_ex(const ringlog_config_t *cfg, ringlog_writer_fn writer, void *user);
 void ringlog_set_clock(ringlog_clock_fn clock);
 void ringlog_set_level(int level);
 int  ringlog_level(void);
@@ -102,6 +125,21 @@ void     ringlog_reset_dropped(void);
 int  ringlog_file_writer(int level, uint64_t timestamp_ms,
                          const char *text, size_t len, void *user);
 void ringlog_set_file(void *fp);
+
+/* ---- 带滚动（rotation）的文件出口 ----
+ * 单文件超过 max_bytes 时滚动：path -> path.1 -> path.2 ...，
+ * 超过 max_files 的最旧文件被删除。max_bytes==0 表示不限制。
+ * 只允许消费者线程调用（与 ringlog_flush 同一线程）。
+ */
+typedef struct ringlog_file_s ringlog_file_t;
+
+ringlog_file_t *ringlog_file_open(const char *path, uint64_t max_bytes,
+                                  uint32_t max_files);
+void ringlog_file_close(ringlog_file_t *f);
+
+/* 作为 writer 使用：user 传 ringlog_file_t* */
+int ringlog_file_rotating_writer(int level, uint64_t timestamp_ms,
+                                 const char *text, size_t len, void *user);
 
 /* ---- 便捷宏 ---- */
 #if RINGLOG_MIN_LEVEL <= RINGLOG_LVL_TRACE

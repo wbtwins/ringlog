@@ -12,6 +12,7 @@
 #include <inttypes.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -66,7 +67,7 @@
     (RINGLOG_CAP_TRACE + RINGLOG_CAP_DEBUG + RINGLOG_CAP_INFO + \
      RINGLOG_CAP_WARN + RINGLOG_CAP_ERROR + RINGLOG_CAP_FATAL)
 
-#define RINGLOG_RING_COUNT (RINGLOG_LVL_COUNT * RINGLOG_SHARDS)
+#define RINGLOG_RING_COUNT (RINGLOG_LVL_COUNT * RINGLOG_SHARDS_MAX)
 
 typedef struct {
     uint64_t ts;
@@ -98,11 +99,16 @@ static FILE              *g_file;
 static ringlog_irq_save_fn    g_irq_save;
 static ringlog_irq_restore_fn g_irq_restore;
 
-/* 每级总容量表（未分片） */
+/* 每级总容量表（未分片）—— 编译期默认值 */
 static const uint32_t g_caps[RINGLOG_LVL_COUNT] = {
     RINGLOG_CAP_TRACE, RINGLOG_CAP_DEBUG, RINGLOG_CAP_INFO,
     RINGLOG_CAP_WARN, RINGLOG_CAP_ERROR, RINGLOG_CAP_FATAL
 };
+
+/* 运行时配置（ringlog_init_ex 可改） */
+static uint32_t g_cap_rt[RINGLOG_LVL_COUNT];
+static uint32_t g_shards_rt = RINGLOG_SHARDS;
+static uint32_t g_slot_size_rt = RINGLOG_SLOT_SIZE;
 
 /* TTAS：先本地空转读，只在锁看似空闲时才发 CAS */
 static void ringlog__spin_lock(volatile int *spin)
@@ -148,48 +154,86 @@ static ringlog_ring *ringlog__ring(int level, unsigned shard)
 {
     if (level < 0) level = 0;
     if (level >= RINGLOG_LVL_COUNT) level = RINGLOG_LVL_COUNT - 1;
-    if (shard >= RINGLOG_SHARDS) shard = 0;
-    return &g_rings[(unsigned)level * RINGLOG_SHARDS + shard];
+    if (shard >= g_shards_rt) shard = 0;
+    return &g_rings[(unsigned)level * RINGLOG_SHARDS_MAX + shard];
 }
 
 /* 关键级别（ERROR/FATAL）量小、竞争少，保持单环全容量 */
 static unsigned ringlog__shard_count(int level)
 {
-    return (level >= RINGLOG_LVL_ERROR) ? 1u : (unsigned)RINGLOG_SHARDS;
+    return (level >= RINGLOG_LVL_ERROR) ? 1u : (unsigned)g_shards_rt;
 }
 
 /* 生产者选片：每个线程首次写入时领一个递增 ID，之后固定。
  * 用 TLS 地址做散列不可靠（相邻线程地址可能落在同一片）。 */
-#if RINGLOG_SHARDS > 1
 static __thread uint32_t g_shard_id = 0xFFFFFFFFu;
 static volatile uint32_t g_shard_counter;
-#endif
 
 static unsigned ringlog__shard(void)
 {
-#if RINGLOG_SHARDS == 1
-    return 0;
-#else
+    if (g_shards_rt == 1u) return 0;
     if (g_shard_id == 0xFFFFFFFFu) {
         g_shard_id = __atomic_fetch_add(&g_shard_counter, 1u, __ATOMIC_RELAXED);
     }
-    return (unsigned)(g_shard_id & (RINGLOG_SHARDS - 1));
-#endif
+    return (unsigned)(g_shard_id & (g_shards_rt - 1u));
 }
 
 /* ---- 配置 ---- */
-void ringlog_init(ringlog_writer_fn writer, void *user)
+void ringlog_config_default(ringlog_config_t *cfg)
 {
-    uint32_t base = 0;
     int level;
-    unsigned shard;
+    if (cfg == NULL) return;
+    for (level = 0; level < RINGLOG_LVL_COUNT; level++) {
+        cfg->cap[level] = g_caps[level];
+    }
+    cfg->shards = RINGLOG_SHARDS;
+    cfg->slot_size = RINGLOG_SLOT_SIZE;
+    cfg->min_level = RINGLOG_MIN_LEVEL;
+}
+
+int ringlog_init_ex(const ringlog_config_t *cfg, ringlog_writer_fn writer, void *user)
+{
+    uint32_t caps[RINGLOG_LVL_COUNT];
+    uint32_t shards, slot_size, total = 0;
+    int level, min_level;
+    uint32_t base = 0;
+    unsigned sh;
+
+    if (cfg == NULL) return -1;
+
+    shards = cfg->shards ? cfg->shards : (uint32_t)RINGLOG_SHARDS;
+    slot_size = cfg->slot_size ? cfg->slot_size : (uint32_t)RINGLOG_SLOT_SIZE;
+    min_level = cfg->min_level;
+
+    if (shards < 1u || shards > (uint32_t)RINGLOG_SHARDS_MAX) return -1;
+    if ((shards & (shards - 1u)) != 0u) return -1;
+    if (slot_size == 0u || slot_size > (uint32_t)RINGLOG_SLOT_SIZE) return -1;
+    if (min_level < 0 || min_level >= RINGLOG_LVL_COUNT) return -1;
 
     for (level = 0; level < RINGLOG_LVL_COUNT; level++) {
-        unsigned nsh = ringlog__shard_count(level);
-        uint32_t cap = g_caps[level] / nsh;
+        uint32_t c = cfg->cap[level] ? cfg->cap[level] : g_caps[level];
+        uint32_t nsh = (level >= RINGLOG_LVL_ERROR) ? 1u : shards;
 
-        for (shard = 0; shard < RINGLOG_SHARDS; shard++) {
-            ringlog_ring *r = ringlog__ring(level, shard);
+        if (c < 2u || (c & (c - 1u)) != 0u) return -1;   /* 必须是 2 的幂 */
+        if (c / nsh < 2u) return -1;                      /* 每片至少 2 格 */
+        caps[level] = c;
+        total += c;
+    }
+    if (total > (uint32_t)RINGLOG_TOTAL_SLOTS) return -1; /* 超出静态池 */
+
+    /* 参数全部合法后才提交，避免半初始化状态 */
+    g_shards_rt = shards;
+    g_slot_size_rt = slot_size;
+    for (level = 0; level < RINGLOG_LVL_COUNT; level++) {
+        g_cap_rt[level] = caps[level];
+    }
+
+    for (level = 0; level < RINGLOG_LVL_COUNT; level++) {
+        unsigned nsh = (level >= RINGLOG_LVL_ERROR) ? 1u : shards;
+        uint32_t cap = caps[level] / nsh;
+
+        for (sh = 0; sh < (unsigned)RINGLOG_SHARDS_MAX; sh++) {
+            ringlog_ring *r = &g_rings[(unsigned)level * RINGLOG_SHARDS_MAX + sh];
             r->base = base;
             r->mask = cap - 1u;
             r->head = 0;
@@ -197,11 +241,21 @@ void ringlog_init(ringlog_writer_fn writer, void *user)
             r->dropped = 0;
             r->failed = 0;
             r->spin = 0;
-            if (shard < nsh) base += cap;
+            if (sh < nsh) base += cap;
         }
     }
+
     g_writer = writer;
     g_user = user;
+    __atomic_store_n(&g_level, min_level, __ATOMIC_RELAXED);
+    return 0;
+}
+
+void ringlog_init(ringlog_writer_fn writer, void *user)
+{
+    ringlog_config_t cfg;
+    ringlog_config_default(&cfg);
+    (void)ringlog_init_ex(&cfg, writer, user);
 }
 
 void ringlog_set_clock(ringlog_clock_fn clock)
@@ -226,6 +280,114 @@ void ringlog_set_file(void *fp)
     g_file = (FILE *)fp;
 }
 
+/* ---- 带滚动的文件出口 ---- */
+static const char *ringlog__level_name(int level);
+
+struct ringlog_file_s {
+    FILE    *fp;
+    char     path[512];
+    uint64_t max_bytes;   /* 0 = 不限制 */
+    uint32_t max_files;   /* 保留的历史文件数，0 = 只保留当前文件 */
+    uint64_t written;     /* 当前文件已写字节 */
+    int      broken;
+};
+
+static int ringlog__file_rotate(ringlog_file_t *f)
+{
+    char oldp[600];
+    char newp[600];
+    uint32_t i;
+
+    if (f->fp != NULL) {
+        fclose(f->fp);
+        f->fp = NULL;
+    }
+
+    if (f->max_files > 0u) {
+        /* 删最旧的，其余依次后移 */
+        snprintf(oldp, sizeof(oldp), "%s.%u", f->path, f->max_files);
+        (void)remove(oldp);
+        for (i = f->max_files; i > 1u; i--) {
+            snprintf(oldp, sizeof(oldp), "%s.%u", f->path, i - 1u);
+            snprintf(newp, sizeof(newp), "%s.%u", f->path, i);
+            (void)rename(oldp, newp);
+        }
+        snprintf(newp, sizeof(newp), "%s.1", f->path);
+        (void)rename(f->path, newp);
+    } else {
+        (void)remove(f->path);
+    }
+
+    f->fp = fopen(f->path, "a");
+    if (f->fp == NULL) {
+        f->broken = 1;
+        return -1;
+    }
+    f->written = 0u;
+    return 0;
+}
+
+ringlog_file_t *ringlog_file_open(const char *path, uint64_t max_bytes,
+                                  uint32_t max_files)
+{
+    ringlog_file_t *f;
+    size_t n;
+
+    if (path == NULL) return NULL;
+    n = strlen(path);
+    if (n == 0u || n >= sizeof(((ringlog_file_t *)0)->path)) return NULL;
+
+    f = (ringlog_file_t *)calloc(1, sizeof(*f));
+    if (f == NULL) return NULL;
+
+    memcpy(f->path, path, n + 1u);
+    f->max_bytes = max_bytes;
+    f->max_files = max_files;
+    f->fp = fopen(f->path, "a");
+    if (f->fp == NULL) {
+        free(f);
+        return NULL;
+    }
+    f->written = (uint64_t)ftell(f->fp);
+    return f;
+}
+
+void ringlog_file_close(ringlog_file_t *f)
+{
+    if (f == NULL) return;
+    if (f->fp != NULL) fclose(f->fp);
+    free(f);
+}
+
+int ringlog_file_rotating_writer(int level, uint64_t timestamp_ms,
+                                 const char *text, size_t len, void *user)
+{
+    ringlog_file_t *f = (ringlog_file_t *)user;
+    size_t estimate;
+    int rc;
+
+    if (f == NULL || f->fp == NULL || f->broken) return -1;
+
+    estimate = len + 48u;   /* 时间戳 + 级别名 + 换行 */
+    if (f->max_bytes != 0u && f->written + (uint64_t)estimate > f->max_bytes) {
+        if (ringlog__file_rotate(f) != 0) return -1;
+    }
+
+    if (timestamp_ms != 0u) {
+        rc = fprintf(f->fp, "%" PRIu64 ".%03" PRIu64 " %s %.*s\n",
+                     timestamp_ms / 1000u, timestamp_ms % 1000u,
+                     ringlog__level_name(level), (int)len, text);
+    } else {
+        rc = fprintf(f->fp, "%s %.*s\n",
+                     ringlog__level_name(level), (int)len, text);
+    }
+    if (rc < 0) return -1;
+
+    f->written += (uint64_t)rc;
+    (void)fflush(f->fp);    /* 崩溃/断电时不丢最后几条 */
+    return 0;
+}
+
 void ringlog_set_irq_hooks(ringlog_irq_save_fn save, ringlog_irq_restore_fn restore)
 {
     g_irq_save = save;
@@ -240,7 +402,7 @@ void ringlog_write_raw(int level, const char *text, size_t len)
     uint32_t head, next;
 
     if (text == NULL) return;
-    if (len > RINGLOG_SLOT_SIZE) len = RINGLOG_SLOT_SIZE;
+    if (len > g_slot_size_rt) len = g_slot_size_rt;
 
     {
         unsigned shard = ringlog__shard();

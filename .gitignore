@@ -5,11 +5,21 @@ test
 bench
 example
 example_embedded
+example_rotation
 
 # runtime output
 *.log
+*.log.[0-9]*
 
 # editor / OS
 .vscode/
 .idea/
 .DS_Store
+
+# 演示材料（不属于库本身）
+deck.json
+build_deck.py
+add_animations.py
+render/
+*.pptx
+*.pdf

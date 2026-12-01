@@ -2,7 +2,7 @@ CC      ?= cc
 CFLAGS  ?= -std=c99 -O2 -Wall -Wextra -pedantic
 SHARDS  ?= 1
 
-BINS = test bench example example_embedded
+BINS = test bench example example_embedded example_rotation
 
 all: $(BINS)
 
@@ -18,10 +18,13 @@ example: example.c ringlog.c ringlog.h
 example_embedded: example_embedded.c ringlog.c ringlog.h
 	$(CC) $(CFLAGS) -o $@ example_embedded.c ringlog.c
 
+example_rotation: example_rotation.c ringlog.c ringlog.h
+	$(CC) $(CFLAGS) -pthread -o $@ example_rotation.c ringlog.c
+
 check: test
 	./test
 
 clean:
-	rm -f $(BINS) *.o example.log
+	rm -f $(BINS) *.o example.log example_rotation.log example_rotation.log.*
 
 .PHONY: all check clean

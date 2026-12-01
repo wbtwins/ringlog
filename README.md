@@ -142,6 +142,42 @@ void log_task(void *arg) {
 
 **关键级别建议**：ERROR/FATAL 的容量按“最坏情况下没人消费时也要能存住”来定，不用跟 DEBUG 抢空间。
 
+## 运行时配置
+
+上面的宏是**编译期上限与默认值**。程序启动时想按实际核数、内存预算调整，用 `ringlog_init_ex()`：
+
+```c
+ringlog_config_t cfg;
+
+ringlog_config_default(&cfg);   /* 先填默认值 */
+cfg.shards    = 4;              /* 4 分片，适配 4 个写入线程 */
+cfg.cap[RINGLOG_LVL_INFO]  = 128;
+cfg.cap[RINGLOG_LVL_DEBUG] = 32;
+cfg.slot_size = 160;            /* 每槽正文上限，<= RINGLOG_SLOT_SIZE */
+cfg.min_level = RINGLOG_LVL_INFO;
+
+if (ringlog_init_ex(&cfg, ringlog_file_rotating_writer, file) != 0) {
+    /* 参数非法，状态未被修改，可以退回默认配置 */
+    ringlog_init(ringlog_file_writer, stderr);
+}
+```
+
+字段填 0 表示沿用编译期默认值。`ringlog_init_ex()` 在提交任何状态前先做完整校验，
+下面这些情况一律返回 `-1`，且**不会留下半初始化的环**：
+
+| 约束 | 原因 |
+|---|---|
+| `shards` 必须是 2 的幂，1..`RINGLOG_SHARDS_MAX`（默认 8） | 选片用 `id & (shards-1)` |
+| 每级 `cap` 必须是 2 的幂 | 槽定位用 `pos & mask` |
+| `cap / shards >= 2` | 每片至少两格，否则分片后放不下一条 |
+| 各级 `cap` 之和 <= 编译期 `RINGLOG_TOTAL_SLOTS` | 槽池是静态数组，运行时只能少用不能超 |
+| `slot_size` 在 1..`RINGLOG_SLOT_SIZE` 之间 | 槽结构体是定长数组 |
+
+`ringlog_init()` 等价于「用默认配置调 `ringlog_init_ex()`」，老代码不用改。
+
+内存占用随 `cap` 之和变化：`总槽数 × (slot_size + 16)`。运行时调小 `cap` 只会让实际使用的槽变少，
+静态池本身仍按编译期上限占内存——想真正省 RAM，还是得改宏重新编译。
+
 ## API
 
 ```c
@@ -167,12 +203,61 @@ void     ringlog_reset_dropped(void);                       /* 同时清零 fail
 /* 内置出口：返回 0 成功，-1 失败 */
 int  ringlog_file_writer(int level, uint64_t ts, const char *text, size_t len, void *user);
 void ringlog_set_file(void *fp);
+
+/* 运行时配置 */
+void ringlog_config_default(ringlog_config_t *cfg);
+int  ringlog_init_ex(const ringlog_config_t *cfg, ringlog_writer_fn writer, void *user);
+
+/* 带滚动的文件出口 */
+ringlog_file_t *ringlog_file_open(const char *path, uint64_t max_bytes, uint32_t max_files);
+void ringlog_file_close(ringlog_file_t *f);
+int  ringlog_file_rotating_writer(int level, uint64_t ts, const char *text, size_t len, void *user);
 ```
 
 writer 签名：`int (*)(int level, uint64_t ts, const char *text, size_t len, void *user)`，
 返回非 0 表示写失败，该条计入 `ringlog_failed()`，**tail 仍然推进**，不会卡住队列。
 
 宏：`RINGLOG_TRACE / DEBUG / INFO / WARN / ERROR / FATAL`。
+
+## 日志滚动
+
+`ringlog_file_writer` 只往一个文件里写，长期运行会把磁盘吃满。要按大小滚动，用 `ringlog_file_*`：
+
+```c
+/* 单文件超过 10 MB 就滚动，最多保留 5 个历史文件 */
+ringlog_file_t *log = ringlog_file_open("/var/log/app.log", 10 * 1024 * 1024, 5);
+if (log == NULL) {
+    /* 打不开就退回 stderr，别让日志系统本身成为故障点 */
+    ringlog_init(ringlog_file_writer, stderr);
+} else {
+    ringlog_config_t cfg;
+    ringlog_config_default(&cfg);
+    cfg.shards = 4;
+    ringlog_init_ex(&cfg, ringlog_file_rotating_writer, log);
+}
+
+/* 退出前 */
+ringlog_file_close(log);
+```
+
+滚动行为：
+
+```
+写满 → app.log 改名 app.log.1
+       app.log.1 → app.log.2
+       ...
+       app.log.5 被删除
+       新建空的 app.log
+```
+
+- `max_bytes = 0`：不限制大小（只按进程生命周期写一个文件）
+- `max_files = 0`：不保留历史，直接删掉旧文件重开
+- 每次写入后 `fflush()`，断电最多丢内核缓冲里还没落盘的那点
+- 滚动只在消费者线程发生（`ringlog_flush` 的调用者），所以不需要额外加锁
+
+**为什么不在 writer 里做时间滚动**：按天滚动需要一个定时器或每次写入都查时钟，
+而大小滚动只需要一个字节计数，成本可以忽略。需要按天归档的话，用 cron 把当天文件
+`mv` 走再 `kill -HUP` 重启进程，或者在应用层自己判断日期。
 
 ## 嵌入式接入（单核必须做）
 
