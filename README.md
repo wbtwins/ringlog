@@ -3,6 +3,8 @@
 Per-level ring-buffer logger for C99. Lock-free consumer, sharded producers,
 bounded memory, no `malloc`, no dependencies. About 450 lines.
 
+[更新日志 CHANGELOG](CHANGELOG.md) · 当前版本 **v1.1.0**（运行时配置 + 日志滚动）
+
 **Features**
 
 - Six levels, each with its own ring — a DEBUG flood cannot evict ERROR/FATAL
