@@ -100,6 +100,11 @@ void ringlog_config_default(ringlog_config_t *cfg);
 
 /* 带配置初始化：成功 0，参数非法 -1（此时不改变任何状态） */
 int ringlog_init_ex(const ringlog_config_t *cfg, ringlog_writer_fn writer, void *user);
+
+/* 用新配置重新初始化，保留当前 writer/user。
+ * 注意：会重置所有环的 head/tail，未消费的日志被丢弃。
+ * 热重载配置时使用（ringlog_config.h 的 ringlog_reload_* 内部调用它）。 */
+int ringlog_reinit(const ringlog_config_t *cfg);
 void ringlog_set_clock(ringlog_clock_fn clock);
 void ringlog_set_level(int level);
 int  ringlog_level(void);

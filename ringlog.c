@@ -258,6 +258,12 @@ void ringlog_init(ringlog_writer_fn writer, void *user)
     (void)ringlog_init_ex(&cfg, writer, user);
 }
 
+int ringlog_reinit(const ringlog_config_t *cfg)
+{
+    /* 保留当前出口，只换结构参数 */
+    return ringlog_init_ex(cfg, g_writer, g_user);
+}
+
 void ringlog_set_clock(ringlog_clock_fn clock)
 {
     g_clock = clock;

@@ -6,6 +6,7 @@ bench
 example
 example_embedded
 example_rotation
+test_config_json
 
 # runtime output
 *.log
@@ -23,3 +24,8 @@ add_animations.py
 render/
 *.pptx
 *.pdf
+
+# demo 产物
+demo/demo
+demo/ringlog.json
+demo/demo.log*

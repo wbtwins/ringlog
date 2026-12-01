@@ -1,0 +1,20 @@
+{
+  "shards": 4,
+  "slot_size": 160,
+  "min_level": "info",
+
+  "capacity": {
+    "trace": 8,
+    "debug": 16,
+    "info": 128,
+    "warn": 64,
+    "error": 32,
+    "fatal": 8
+  },
+
+  "file": {
+    "path": "/var/log/app.log",
+    "max_bytes": 10485760,
+    "max_files": 5
+  }
+}

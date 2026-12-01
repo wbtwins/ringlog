@@ -180,6 +180,101 @@ if (ringlog_init_ex(&cfg, ringlog_file_rotating_writer, file) != 0) {
 内存占用随 `cap` 之和变化：`总槽数 × (slot_size + 16)`。运行时调小 `cap` 只会让实际使用的槽变少，
 静态池本身仍按编译期上限占内存——想真正省 RAM，还是得改宏重新编译。
 
+## 作为库使用
+
+```bash
+make                # 生成 libringlog.a（ringlog.o + ringlog_config.o）
+sudo make install   # 头文件 → /usr/local/include，库 → /usr/local/lib，配置模板 → /usr/local/etc
+```
+
+别的项目只需要三样东西：**两个头文件 + 一个静态库 + 一个 JSON 配置**。
+
+```c
+#include <ringlog.h>
+#include <ringlog_config.h>
+
+ringlog_config_t cfg;
+ringlog_file_config_t fc;
+char err[256];
+
+if (ringlog_config_load_json_ex(&cfg, &fc, "/etc/ringlog.json", err, sizeof err) != 0) {
+    fprintf(stderr, "配置错误: %s\n", err);   /* 带行号 */
+    return 1;
+}
+
+ringlog_file_t *file = ringlog_file_open(fc.path, fc.max_bytes, fc.max_files);
+ringlog_init_ex(&cfg, ringlog_file_rotating_writer, file);
+```
+
+```bash
+cc main.c -lringlog
+```
+
+`demo/` 目录是一个完整的外部项目示例（`cd demo && make run` 可直接跑）。
+
+不想用配置文件时，只链接 `ringlog.c` 也行——`ringlog_config.c` 是可选层，
+不参与链接就不会把 JSON 解析器和 stdio 依赖带进来（MCU 场景）。
+
+## JSON 配置文件
+
+```json
+{
+  "shards": 4,
+  "slot_size": 160,
+  "min_level": "info",
+
+  "capacity": {
+    "trace": 8, "debug": 16, "info": 128,
+    "warn": 64, "error": 32, "fatal": 8
+  },
+
+  "file": {
+    "path": "/var/log/app.log",
+    "max_bytes": 10485760,
+    "max_files": 5
+  }
+}
+```
+
+| 键 | 类型 | 缺省 | 说明 |
+|---|---|---|---|
+| `shards` | 整数 | 1 | 分片数，必须 2 的幂，≤ `RINGLOG_SHARDS_MAX` |
+| `slot_size` | 整数 | 192 | 槽内正文上限，≤ `RINGLOG_SLOT_SIZE` |
+| `min_level` | 字符串/整数 | 0 | `trace`/`debug`/`info`/`warn`/`error`/`fatal` |
+| `capacity.*` | 整数 | 编译期值 | 各级槽数，必须 2 的幂且 ≥2 |
+| `file.path` | 字符串 | — | 日志文件路径 |
+| `file.max_bytes` | 整数 | 0 | 单文件上限，0 = 不限制 |
+| `file.max_files` | 整数 | 0 | 保留的历史文件数 |
+
+规则：
+
+- **缺省的键沿用编译期默认值**，配置文件只写想改的项
+- **未知的键被忽略**，方便向前兼容（老版本读新配置不会报错）
+- **语法错误带行号**：`第 7 行: 对象成员之间需要 ',' 或 '}'`
+- **解析失败不改动传入结构**：先解析到临时结构，全部校验通过才提交
+
+## 配置热重载
+
+```c
+/* 方式一：自己判断时机（如收到 SIGHUP） */
+if (ringlog_reload("/etc/ringlog.json", err, sizeof err) != 0) {
+    RINGLOG_ERROR("重载失败，继续用旧配置: %s", err);
+}
+
+/* 方式二：按 mtime 自动判断，文件没改就不做事 */
+int rc = ringlog_reload_if_changed("/etc/ringlog.json", err, sizeof err);
+/* rc: 1=已重载  0=没变化  -1=失败 */
+```
+
+**语义说明（重要）**：
+
+- 重载会**重新初始化所有环**，队列里未消费的日志**被丢弃**
+- 重载失败（JSON 错、参数非法）时**运行中的配置保持不变**，不会半途改坏
+- 保留当前的 `writer` / `user`，不用重新注册出口
+
+所以热重载适合在「业务低峰 + 队列接近空」时触发。如果要求零丢失，
+应该用 `ringlog_flush(0)` 先排空，再重载。
+
 ## API
 
 ```c
